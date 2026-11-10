@@ -1,0 +1,2 @@
+round,nodes,directed_edges,total_interactions,density,reciprocity,connected_components,isolated_agents,average_clustering,modularity,community_count,incoming_interaction_gini
+1,5,4,4,0.2,0.5,3,2,0.3779763149684619,0.0,3,0.5
