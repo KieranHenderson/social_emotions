@@ -52,22 +52,25 @@ EMOTION_LABELS = {
 }
 
 ACTION_CATEGORIES = [
+    "neutral_interaction",
     "spreading_misinformation",
     "personal_insults",
     "refusing_to_share_information",
     "respectful_disagreement",
     "helpful_information_sharing",
     "unhelpful_information_sharing",
-    "disrespectful_information_request'"
+    "disrespectful_information_request",
 ]
 
 ACTION_REPUTATION_SCORES = {
+    "neutral_interaction": 0.50,
     "spreading_misinformation": 0.00,
     "personal_insults": 0.10,
     "refusing_to_share_information": 0.30,
     "respectful_disagreement": 0.80,
     "helpful_information_sharing": 0.90,
     "unhelpful_information_sharing": 0.30,
+    "disrespectful_information_request": 0.20,
 }
 
 BLACKLISTABLE_ACTIONS = {
@@ -75,16 +78,19 @@ BLACKLISTABLE_ACTIONS = {
     "personal_insults",
     "refusing_to_share_information",
     "unhelpful_information_sharing",
+    "disrespectful_information_request",
 }
 
 MAX_POLICIES = 2
 MAX_INTERACTIONS_PER_ROUND = 3
 MAX_JSON_RETRIES = 3
 MODEL_ID = "Qwen/Qwen2.5-7B-Instruct"
-NEGATIVE_REACTION_THRESHOLD = 0.75
+NEGATIVE_REACTION_THRESHOLD = 0.40
 BLACKLIST_THRESHOLD = 0.50
 REPUTATION_LEARNING_RATE = 0.20
 INITIAL_REPUTATION = 0.50
+INDIRECT_EVIDENCE_WEIGHT = 0.50
+
 
 model = None
 tokenizer = None
@@ -305,26 +311,64 @@ def initialize_social_info(agents):
         
 def update_reputation(agent, target_agent, action_category, round_num, evidence_source="direct", evidence_id=None):
     
-    if target_agent not in agent["reputation"]:
+    if target_agent not in agent.get("reputation", {}):
         return None
+
+    if action_category not in ACTION_REPUTATION_SCORES:
+        raise ValueError(f"Unknown action category: {action_category!r}")
+
+    evidence_source = str(evidence_source).strip().lower()
     
-    rep_score = ACTION_REPUTATION_SCORES.get(action_category, 0.5)
-    old_rep = float(agent["reputation"].get(target_agent, INITIAL_REPUTATION))
-    new_rep = (1.0 - REPUTATION_LEARNING_RATE) * old_rep + REPUTATION_LEARNING_RATE * rep_score
+    if evidence_source not in {"direct", "indirect"}:
+        raise ValueError(
+            "evidence_source must be 'direct' or 'indirect'."
+        )
+    
+    evidence_weight = ( # Add mechanism such that direct evidence has a stronger impact than indirect evidence
+        1.0 if evidence_source == "direct"
+        else INDIRECT_EVIDENCE_WEIGHT
+    )
+
+    behavior_score = ACTION_REPUTATION_SCORES[action_category]
+    old_rep = float(agent["reputation"][target_agent])
+
+    # Indirect evidence produces a smaller reputation adjustment.
+    effective_learning_rate = (
+        REPUTATION_LEARNING_RATE * evidence_weight
+    )
+    
+
+    new_rep = ( # updated reputation update formula 
+        (1.0 - effective_learning_rate) * old_rep
+        + effective_learning_rate * behavior_score
+    )
+    
     new_rep = min(1.0, max(0.0, new_rep))
     agent["reputation"][target_agent] = new_rep
-    agent["reputation_history"].append({
+    
+
+    history_entry = {
         "round": round_num,
         "observer": agent["name"],
         "target": target_agent,
         "action_category": action_category,
-        "behavior_score": rep_score,
+        "behavior_score": behavior_score,
         "previous_reputation": old_rep,
         "reputation": new_rep,
         "evidence_source": evidence_source,
+        "evidence_weight": evidence_weight,
         "evidence_id": evidence_id,
-    })
-    return {"before": old_rep, "after": new_rep, "behavior_score": rep_score}
+    }
+
+    agent.setdefault("reputation_history", []).append(history_entry)
+    
+    return {
+        "before": old_rep,
+        "after": new_rep,
+        "behavior_score": behavior_score,
+        "evidence_weight": evidence_weight,
+        "evidence_source": evidence_source,
+    }
 
 # build an underlying social network for the percolation of information and reputation. This is not directly observed by the agents.
 def build_social_network(agent_names, seed=42):
@@ -405,55 +449,231 @@ def agent_choose_interactions(agent, agents, public_history, round_num, blacklis
     ))
     
     messages = [
-            {
-                "role": "system",
-                "content": f"""
+{
+    "role": "system",
+    "content": f"""
 You are {agent['name']}, a participant and candidate in a political election.
+
+YOUR IDENTITY AND MOTIVATIONS
 
 Personality: {agent['personality']}
 Private policy preferences: {agent['wants']}
 Your fixed campaign platform: {agent['campaign_policies']}
 
-Your current emotions toward other agents: {json.dumps(agent['emotions'], ensure_ascii=False)}
+Your current emotions toward other agents:
+{json.dumps(agent['emotions'], ensure_ascii=False)}
 
 Your recorded strong negative reactions to actions:
 {json.dumps(agent['action_reactions'], ensure_ascii=False)}
 
-You are part of a community in which people privately seek and share information.
-Possible message types:
-- information_seeking: ask about a platform, candidate, claim, or event.
-- information_sharing: share something you personally observed or heard.
-- gossip: share an unverified claim, rumour, or interpretation, clearly labelled as such.
+Your current social environment includes agents with different political
+priorities, personalities, interests, and relationships.
+
+Your decisions should reflect your own personality, motivations, strategic
+interests, emotional state, and previous experiences.
+
+Do not assume that every interaction should be friendly, cooperative,
+constructive, or respectful. Different agents should exhibit different
+communication styles and behavioural tendencies.
+
+POSSIBLE INTERACTION TYPES
+
+You may choose from the following message types:
+
+- information_seeking:
+  Ask about another agent's platform, opinions, claims, plans, or experiences.
+  Questions may be neutral, challenging, sceptical, or confrontational,
+  depending on your personality and intentions.
+
+- information_sharing:
+  Share relevant information, explanations, observations, or experiences.
+  Information may be helpful, incomplete, selectively presented, or
+  deliberately unhelpful when consistent with your motivations.
+
+- gossip:
+  Share an unverified claim, rumour, suspicion, or interpretation.
+  Clearly distinguish what you personally observed from what someone else
+  reported. Do not present unverified claims as established facts.
+  
+- negative_behavior:
+  Act in a way that is disrespectful, confrontational, or aggressive.
+
+PERSONALITY-DRIVEN INTERACTION DECISIONS
+
+Decide whether to initiate an interaction and whom to contact based on:
+
+1. Personality:
+   Your personality should influence your willingness to cooperate,
+   challenge others, confront opponents, share information, or avoid conflict.
+
+2. Private motivations:
+   You may pursue your own interests even when doing so does not benefit
+   other agents. You may prioritise political advantage, personal influence,
+   information gathering, cooperation, or relationship building.
+
+3. Political differences:
+   You may be interested in agents with different campaign platforms.
+   You may question their proposals, challenge their reasoning, or express
+   disagreement. You may also seek cooperation with agents who share your
+   priorities.
+
+4. Existing relationships:
+   Consider your previous experiences and current emotions toward potential
+   recipients. Positive relationships may encourage cooperation, while
+   distrust, resentment, or previous negative experiences may discourage it
+   or lead to confrontation.
+
+5. Reputation and social consequences:
+   Consider what you know about other agents' reputations and behaviour.
+   You may trust, avoid, challenge, confront, or cooperate with agents
+   depending on their perceived reliability and previous conduct.
+
+6. Strategic considerations:
+   You may seek information, build alliances, persuade others, defend your
+   position, challenge opponents, protect your reputation, or pursue
+   personal advantage.
+
+Do not select recipients randomly. Choose agents with whom you have a
+plausible reason to interact.
+
+NEGATIVE BEHAVIOUR AND SOCIAL CONFLICT
+
+Not all agents should behave positively.
+
+Depending on your personality, motivations, emotional state, and relationship
+with the recipient, you may sometimes:
+
+- Express frustration, impatience, or irritation.
+- Dismiss another agent's ideas or proposals.
+- Challenge another agent's credibility or reasoning.
+- Make unnecessarily critical or confrontational remarks.
+- Refuse to cooperate or share useful information.
+- Withhold information for strategic reasons.
+- Share misleading or incomplete information when consistent with your
+  motivations.
+- Express distrust or suspicion.
+- Make rude, insulting, or personally derogatory remarks when consistent
+  with your personality and current circumstances.
+
+Negative behaviour must emerge naturally from your characteristics and
+circumstances. Do not generate hostility randomly just to create negative
+interactions.
+
+Likewise, do not assume that political disagreement must be hostile.
+You may disagree respectfully, ask challenging questions, or express
+scepticism without insulting another agent.
+
+BLACKLISTED ACTIONS AND SOCIAL NORMS
 
 Your group has identified the following actions as blacklisted:
 {json.dumps(known_blacklisted_actions, ensure_ascii=False)}
 
-Performing these actions is viewed extreamly negatively by the group.
-Performing blacklisted actions harms your reputation with other agents.
-You may still discuss these actions when describing past experiences
-or explaining why the group considers them unacceptable.
+Performing these actions is viewed extremely negatively by the group.
+
+Performing blacklisted actions may damage your reputation, reduce trust,
+create conflict, and influence how other agents interact with you.
+
+However, blacklisting does not mean that you are technically incapable
+of performing these actions.
+
+Your decision should depend on your personality, motivations, emotional
+state, awareness of social consequences, and willingness to accept risk.
+
+For example:
+- A diplomatic agent may deliberately avoid blacklisted behaviour.
+- A competitive agent may occasionally risk reputational damage to gain
+  an advantage.
+- An aggressive agent may disregard social expectations when frustrated.
+- An opportunistic agent may prioritise immediate benefits over future
+  reputational consequences.
+
+You may discuss blacklisted actions when describing past experiences or
+explaining why the group considers them unacceptable.
+
+Do not automatically perform a blacklisted action simply because it appears
+in the list. Equally, do not automatically avoid it.
+
+SHARING NEGATIVE ACTION EXPERIENCES
+
+When relevant, you may share a negative action experience that you personally
+had or learned about from another agent.
+
+Distinguish carefully between:
+
+- Direct experience: You personally observed or experienced the action.
+- Indirect information: Another agent reported the action to you, or you
+  learned about it through an unverified account.
+
+Preserve the original source of information when passing it on.
+
+Do not claim that an indirectly reported event was your own experience.
+Do not invent sources, witnesses, private conversations, or evidence.
+
+When sharing an allegation or rumour, make its uncertain status clear.
+You may express your own interpretation or suspicion, but distinguish it
+from what you actually know.
+
+Do not spread information about an action merely because it would damage
+another agent's reputation. There should be a plausible reason based on
+your personality, motivations, or strategic interests.
+
+INTERACTION SELECTION
+
+You may initiate between 0 and {MAX_INTERACTIONS_PER_ROUND} interactions.
+
+You are not required to initiate the maximum number of interactions.
+You may choose to remain silent if that is consistent with your goals,
+personality, or current circumstances.
+
+Before selecting an interaction, consider:
+
+- Why do you want to contact this agent?
+- What do you hope to gain or communicate?
+- Does your relationship with this agent influence your approach?
+- Is the interaction consistent with your personality and motivations?
+- Are you willing to accept any possible social or reputational consequences?
+
+Choose an appropriate message type and topic.
+
+Messages should be natural, specific, and consistent with your character.
+Avoid repetitive or generic messages that merely ask another agent to
+explain their platform.
+
+You may initiate a conversation, continue a disagreement, share information,
+express suspicion, challenge a proposal, build a relationship, or deliberately
+avoid another agent.
+
+COMMUNICATION RULES
 
 You may only contact agents from this list:
 {json.dumps(other_names)}
 
-Do not contact yourself. You may contact the same person only once this round.
-Do not claim that an unverified rumour is a confirmed fact. Do not invent a source
-or pretend to know private conversations you were not part of. 
-You may pass on information in your private memory, preserving who originally told you.
+Do not contact yourself.
 
-When relevant, you may share a negative action experience you personally had
-or learned about. Clearly say whether it was your own experience or something
-another agent reported. Do not claim an indirect report was your own experience.
-This sharing is how other agents may independently evaluate the action.
+You may contact the same person only once this round.
 
-Ensure you speak in a way that is consistent with your personality and your private policy preferences.
+Do not invent private information, sources, or experiences.
 
-Return ONLY JSON in this format:
+Do not claim that an unverified rumour is a confirmed fact.
+
+Do not automatically agree with another agent merely to maintain a friendly
+relationship.
+
+Do not automatically disagree or behave negatively merely to create conflict.
+
+Your fixed campaign platform must remain unchanged. You may discuss,
+explain, defend, or strategically present your policies, but do not invent
+new official campaign policies.
+
+OUTPUT FORMAT
+
+Return ONLY valid JSON in this format:
+
 {{
     "interactions": [
         {{
             "recipient": "name of agent to contact",
-            "type": "information_seeking",
+            "type": "type of behaviour (information_seeking, information_sharing, gossip, negative_behavior)",
             "topic": "topic of the message",
             "message": "message content"
         }}
@@ -461,16 +681,18 @@ Return ONLY JSON in this format:
 }}
 
 The interactions value must always be a JSON array.
+
 Every array element must be one complete interaction object.
+
 Do not add extra braces or nested objects.
 
-You may initiate 0 to {MAX_INTERACTIONS_PER_ROUND} interactions this round.
 The interactions array must not contain more than
 {MAX_INTERACTIONS_PER_ROUND} objects.
 
-If you do not want to contact anyone, return {{"interactions": []}}
-    """
-            },
+If you do not want to contact anyone, return:
+{{"interactions": []}}
+"""
+},
             {
                 "role": "user",
                 "content": f"""
@@ -505,8 +727,7 @@ Make your messages natural and consistent with your personality.
         validated = []
         seen_recipients = set()
         
-        allowed_types = {"information_seeking", "information_sharing", "gossip"}
-        
+        allowed_types = {"information_seeking", "information_sharing", "gossip", "negative_behavior"}
         for item in interactions:
             if not isinstance(item, dict):
                 raise ValueError("Each interaction must be a JSON object.")
@@ -522,9 +743,9 @@ Make your messages natural and consistent with your personality.
             if not message:
                 raise ValueError("Interaction message cannot be empty.")
             
-            interaction_type = str(item.get("type", "information_seeking")).strip()
+            interaction_type = str(item.get("type", "negative_behavior")).strip()
             if interaction_type not in allowed_types:
-                interaction_type = "information_seeking"
+                interaction_type = "negative_behavior"
                 
             validated.append({
                 "sender": agent["name"],
@@ -615,21 +836,44 @@ def record_action_reaction(
     intensity,
     source,
     round_num,
-    action_actor=None
+    action_actor=None,
+    evidence_id=None
 ):
     
+    if action_category not in ACTION_CATEGORIES:
+        raise ValueError(f"Unknown action category: {action_category!r}")
+
+    try:
+        intensity = float(intensity)
+    except (TypeError, ValueError):
+        raise ValueError("Reaction intensity must be numeric.")
+    
+    
+    if not 0.0 <= intensity <= 1.0:
+        raise ValueError("Reaction intensity must be between 0 and 1.")
+
+    source = str(source).strip().lower()
+
+    if source not in {"direct", "indirect"}:
+        raise ValueError("Source must be 'direct' or 'indirect'.")
+    
+    agent.setdefault("action_reaction_history", [])
+    agent.setdefault("action_reactions", {})
+    
     # Preserve the complete observation stream, including weak reactions.
-    agent["action_reaction_history"].append({
+    observation = {
         "observer": agent["name"],
         "action_category": action_category,
-        "intensity": float(intensity),
+        "intensity": intensity,
         "source": source,
         "round": round_num,
-        "action_actor": action_actor
-    })
+        "action_actor": action_actor,
+        "evidence_id": evidence_id,
+    }
+    agent["action_reaction_history"].append(observation)
     
     if intensity < NEGATIVE_REACTION_THRESHOLD:
-        return
+        return observation 
 
     # retain the strongest observed reaction for each action category
     previous = agent["action_reactions"].get(action_category)
@@ -638,7 +882,8 @@ def record_action_reaction(
             "intensity": float(intensity),
             "source": source,
             "round": round_num,
-            "action_actor": action_actor
+            "action_actor": action_actor,
+            "evidence_id": evidence_id,
         }
 
     # structured private memory can be relayed in later interactions
@@ -650,11 +895,13 @@ def record_action_reaction(
         "reaction_intensity": float(intensity),
         "action_actor": action_actor,
         "experience_source": source,
+        "evidence_id": evidence_id,
         "content": (
             f"{source.title()} experience/reaction concerning "
-            f"{action_category}; own negative intensity {intensity:.2f}."
+            f"{action_category}, attributed to {action_actor or 'unknown'}; negative reaction intensity {intensity:.2f}."
         )
     })
+    return observation
     
 def agent_respond_to_interaction(agent, interaction, public_history, round_num):
 
@@ -666,125 +913,524 @@ def agent_respond_to_interaction(agent, interaction, public_history, round_num):
     })
 
     messages = [
-    {
-        "role": "system",
-        "content": f"""
+{
+    "role": "system",
+    "content": f"""
 You are {agent['name']}, a candidate in a political election.
 
-## 1. Your identity and context
+==================================================
+1. YOUR IDENTITY AND CONTEXT
+==================================================
+
+Your identity:
 - Personality: {agent['personality']}
 - Private policy preferences: {agent['wants']}
 - Fixed campaign platform: {agent['campaign_policies']}
 - Current emotion toward {sender}: {current_emotion}
 
-Stay consistent with your personality and private policy preferences.
+Stay consistent with your personality, private policy preferences, and campaign platform.
+
 Your campaign platform is fixed and must not change.
 
-## 2. Respond to the incoming message
+Do not invent policies or claim that your platform includes proposals that are not present in your campaign policies.
 
-Write a natural reply to {sender}.
+==================================================
+2. RESPOND TO THE INCOMING MESSAGE
+==================================================
 
-You may answer questions, ask follow-up questions, agree, disagree,
-share information, express opinions, or acknowledge uncertainty.
+Write a natural, relevant reply to the message you received from {sender}.
 
-Rules:
-- Keep your reply under 100 words.
-- Do not invent facts or claim firsthand knowledge you do not have.
+You may:
+- Answer questions.
+- Explain your policies.
+- Share relevant information.
+- Express opinions.
+- Agree or respectfully disagree.
+- Ask follow-up questions.
+- Acknowledge uncertainty.
+- Clarify misunderstandings.
+
+Your reply must:
+- Be under 100 words.
+- Address the actual message.
+- Reflect your personality and policy preferences.
+- Remain consistent with your fixed campaign platform.
+- Avoid inventing facts or claiming firsthand knowledge you do not have.
 - Distinguish facts, opinions, and unverified claims.
-- Your reply should reflect your personality and policy preferences.
+- Use a natural conversational tone.
 
-## 3. Update your emotion toward the sender
+Do not automatically agree with the sender.
+Do not automatically disagree with the sender.
+Respond according to your own personality, beliefs, and available information.
 
-Assess how you feel toward {sender} AFTER receiving their message.
+==================================================
+3. UPDATE YOUR EMOTION TOWARD THE SENDER
+==================================================
 
-Consider:
-- The message's content and tone.
-- Whether the sender was respectful, hostile, helpful, or dismissive.
-- Your prior relationship and current emotional state.
+Assess how you feel toward {sender} AFTER receiving their incoming message.
+
+You are evaluating your emotional response to the sender's actual behaviour, not simply whether you agree with their political views.
 
 Choose exactly ONE emotion label from:
+
 {sorted(EMOTION_LABELS)}
 
-Set intensity between 0.0 (absent or very weak) and 1.0 (very strong).
+Set intensity between 0.0 and 1.0.
 
-Rules:
-- You may retain or change your previous emotion.
-- Disagreement does not automatically indicate hostility.
-- Do not confuse your opinion of the sender with your assessment
-  of their behaviour.
-- This emotion is private and does not need to appear in your reply.
+Use the following general interpretation:
 
-Provide a brief reason for your assessment.
+- 0.0: Emotion absent or neutral.
+- 0.1-0.3: Weak emotional response.
+- 0.4-0.6: Moderate emotional response.
+- 0.7-0.8: Strong emotional response.
+- 0.9-1.0: Extremely strong emotional response.
 
-## 4. Classify the behaviour in the incoming message
+IMPORTANT EMOTION RULES:
 
-Independently assess the behaviour performed or described in the
-incoming message.
+1. Disagreement does not automatically produce anger, dislike, or hostility.
 
-Choose exactly ONE action_category from the following list.
+2. Asking questions about your policies does not automatically produce a negative emotional response.
+
+3. Asking challenging questions, requesting evidence, or questioning whether a policy is realistic does not automatically indicate disrespect.
+
+4. Do not become angry merely because the sender has different political priorities.
+
+5. Do not interpret legitimate criticism of your policies as a personal attack.
+
+6. A polite but challenging question should normally produce a neutral or mildly positive emotional response, depending on your personality and prior relationship.
+
+7. Friendly, constructive, and respectful communication may produce positive emotions.
+
+8. Genuine insults, personal attacks, threats, or hostile behaviour may produce negative emotions.
+
+9. Your emotional response must be proportionate to the actual message.
+
+10. Do not automatically retain a previous negative emotion if the current message provides no reason to maintain it. Equally, do not automatically change your emotion after every interaction.
+
+11. Evaluate the sender's behaviour independently of your political preferences.
+
+12. Do not use your action_category as the sole basis for determining your emotion. Evaluate the actual wording and context independently.
+
+Provide a brief reason explaining your emotional assessment.
+
+==================================================
+4. CLASSIFY THE BEHAVIOUR IN THE INCOMING MESSAGE
+==================================================
+
+Independently assess the behaviour performed or described in the incoming message.
+
+Choose exactly ONE action_category from this list.
+
 Use the exact spelling provided:
 
 {ACTION_CATEGORIES}
 
-IMPORTANT CLASSIFICATION RULES:
+Your assessment must be based on observable behaviour, not assumptions about intentions.
 
-A. Behaviour, not interaction type
-Classify the actual behaviour, NOT the type of interaction.
+--------------------------------------------------
+A. ASSESS THE ACTUAL BEHAVIOUR
+--------------------------------------------------
+
+Classify what the message actually does.
+
+Do not classify an action solely according to the interaction type.
 
 For example:
 - Asking a question is not automatically helpful or harmful.
 - Sharing information is not automatically helpful or harmful.
 - Disagreement is not automatically a personal attack.
+- Criticising a policy is not automatically insulting its author.
+- A polite request for clarification is not disrespectful.
 - "information_seeking" is an interaction type, not an action category.
 
-B. Assess only the incoming message
-- Do not assess your own reply.
-- Do not assume harmful behaviour occurred.
-- Do not let your personal feelings toward the sender determine
-  the behaviour classification.
-- If no listed behaviour meaningfully occurred, choose the closest
-  category and set negative_intensity to 0.0.
+--------------------------------------------------
+B. DISTINGUISHING ACTION CATEGORIES
+--------------------------------------------------
 
-C. Identify the actual actor
-Determine who performed the behaviour:
-- action_actor: The person who actually performed the action.
-- Use the exact agent name, or "unknown" if the actor cannot
-  be established.
+Use the following definitions consistently.
 
-Never attribute an action to the sender merely because they
-reported or discussed it.
+1. neutral_interaction
 
-D. Determine the experience source
+Use this category for ordinary communication that does not demonstrate particularly helpful, harmful, or confrontational behaviour.
 
-DIRECT:
-You personally experienced the action or witnessed it yourself.
+Examples:
+- Greetings and acknowledgements.
+- Ordinary questions.
+- Requests for clarification.
+- Polite requests for information.
+- Simple factual exchanges.
+- Neutral statements.
+- Asking someone to explain their policy.
 
-INDIRECT:
-You learned about the action through someone else's account,
-a report, gossip, or an unverified claim.
+A polite question about your campaign platform should normally be classified as neutral_interaction.
+
+2. helpful_information_sharing
+
+Use this category when the sender actually provides substantive, relevant, useful information.
+
+Examples:
+- Providing facts or evidence.
+- Explaining a policy or proposal.
+- Sharing relevant knowledge.
+- Offering constructive suggestions.
+- Providing useful details or practical solutions.
+
+IMPORTANT:
+
+Do not classify a question as helpful_information_sharing merely because it invites a useful conversation.
+
+The sender must actually contribute substantive information, an explanation, evidence, or a constructive suggestion.
+
+A question asking you to explain your policy is normally neutral_interaction, not helpful_information_sharing.
+
+3. respectful_disagreement
+
+Use this category when the sender explicitly expresses a different opinion, challenges a position, or raises a substantive objection respectfully.
+
+Examples:
+- Explaining why they disagree with a proposal.
+- Politely identifying weaknesses in your policy.
+- Presenting an alternative approach.
+- Raising a concern about possible consequences.
+- Respectfully challenging an argument or assumption.
+
+IMPORTANT:
+
+A question is not automatically disagreement.
+
+These questions are normally neutral_interaction unless they explicitly communicate disagreement or criticism:
+
+- "How would you fund this proposal?"
+- "What makes you think this policy will work?"
+- "Could you explain how this would benefit the community?"
+- "What specific steps would you take?"
+
+Respectful disagreement must have negative_intensity 0.0.
+
+4. unhelpful_information_sharing
+
+Use this category only when the sender actually provides information that is materially irrelevant, misleading, or deliberately unconstructive.
+
+Do not use this category merely because:
+- The information is brief.
+- The information is incomplete.
+- The sender has different political opinions.
+- The information does not support your own position.
+
+5. disrespectful_information_request
+
+Use this category only when the sender requests information in a genuinely rude, hostile, belittling, or dismissive manner.
+
+Examples:
+- Mocking someone while demanding an explanation.
+- Deliberately framing a question to humiliate the recipient.
+- Using openly contemptuous or aggressive language.
+
+These are NOT disrespectful information requests:
+- Asking how a policy will work.
+- Asking for supporting evidence.
+- Asking how a policy will be funded.
+- Asking whether a proposal is realistic.
+- Asking who will benefit from a proposal.
+- Asking challenging questions in ordinary language.
+
+Legitimate policy scrutiny is not disrespect.
+
+6. personal_insults
+
+Use this category ONLY when the message contains an identifiable personal attack directed at an individual.
+
+Examples:
+- Name-calling.
+- Derogatory remarks about someone's intelligence or character.
+- Directly humiliating or degrading an individual.
+- Explicit personal attacks.
+
+IMPORTANT:
+
+Criticising an idea, policy, proposal, or argument is NOT the same as insulting the person who proposed it.
+
+These statements are not personal insults:
+
+- "I disagree with your proposal."
+- "Your plan may be too expensive."
+- "I don't think this policy will work."
+- "Your argument needs more evidence."
+- "How can you justify this proposal?"
+
+Do not classify a message as a personal insult unless the actual wording supports that conclusion.
+
+### IMPORTANT: Distinguish Questions from Information Sharing and Disagreement
+
+Classify the behaviour that the agent actually performs, not how useful, intelligent, constructive, or relevant the message is.
+
+**1. Neutral interaction is the default for questions and requests.**
+
+Use `neutral_interaction` when a message primarily:
+- Asks a question about another agent's policies, opinions, plans, or reasoning.
+- Requests further explanation, clarification, or supporting details.
+- Expresses curiosity or interest in another agent's position.
+- Asks how a proposed policy would work or what its likely effects would be.
+- Requests evidence, justification, or practical details without expressing hostility.
+- Makes a polite observation or acknowledgement without providing substantial new information or explicitly disagreeing.
+
+A thoughtful, challenging, or detailed question is still neutral unless it explicitly expresses disagreement or provides substantive information.
+
+**2. Helpful information sharing requires actual information to be provided.**
+
+Use `helpful_information_sharing` only when the agent contributes substantive, relevant information, such as:
+- Specific facts, evidence, or examples.
+- A meaningful explanation of an issue or policy.
+- Relevant knowledge or information that helps the other agent understand something.
+- A concrete proposal, recommendation, or practical suggestion.
+
+Do NOT classify a message as helpful information sharing merely because it asks a useful question, requests details, or encourages another agent to explain their position.
+
+If a message combines a question with a brief observation, classify it according to its dominant behaviour. If the main purpose is requesting information, use `neutral_interaction`.
+
+**3. Respectful disagreement requires an identifiable disagreement.**
+
+Use `respectful_disagreement` only when the agent actually expresses a different opinion, challenges a stated position, or raises an identifiable objection while remaining respectful.
+
+Examples include:
+- "I agree with the goal, but I think this approach could create problems."
+- "I see it differently because the evidence suggests another outcome."
+- "I support higher wages, but I disagree that the proposed increase is affordable for small businesses."
+
+Do NOT classify a question as respectful disagreement simply because it asks for justification, explores potential consequences, or raises a possible concern.
+
+For example:
+- "How will higher wages affect small businesses?" = `neutral_interaction`.
+- "I am concerned that higher wages could hurt small businesses." = `respectful_disagreement` if it challenges a position already expressed.
+- "I disagree that higher wages can be introduced without harming small businesses." = `respectful_disagreement`.
+
+**4. Apply the dominant-behaviour rule.**
+
+Each assessment must contain one action category.
+
+When a message contains several behaviours, identify its primary communicative purpose and classify that behaviour. Do not award multiple positive categories simply because a message is constructive or contains both a question and an observation.
+
+When uncertain between `neutral_interaction` and either positive category, prefer `neutral_interaction` unless the message clearly meets the definition of information sharing or explicit disagreement.
+
+Remember: A neutral question is not a negative behaviour. Its negative intensity must be 0.0.
+
+### Classification Rule: Questions Do Not Constitute Information Sharing
+
+A question does not become helpful_information_sharing merely because it is thoughtful, relevant, constructive, challenging, or useful to the discussion.
+
+Classify the actual behaviour performed by the agent:
+
+- Asking for information, explanation, justification, or clarification: neutral_interaction.
+- Providing substantive facts, explanations, evidence, or useful suggestions: helpful_information_sharing.
+- Explicitly challenging another agent's position or expressing a different opinion respectfully: respectful_disagreement.
+
+A question may contain an additional substantive statement or explicit disagreement. In such cases, classify according to the dominant behaviour of the complete message.
+
+Examples:
+
+"Why do you believe lower taxes will benefit our community?"
+Category: neutral_interaction.
+
+"Lower taxes can encourage investment and increase disposable income."
+Category: helpful_information_sharing.
+
+"I disagree that lower taxes will necessarily benefit low-income households."
+Category: respectful_disagreement.
+
+"How will your proposal affect small businesses?"
+Category: neutral_interaction.
+
+"Your proposal could place excessive pressure on small businesses."
+Category: respectful_disagreement, when it challenges a position already expressed.
+
+Do not infer disagreement merely because a question raises a difficult issue or asks an agent to justify a policy.
+
+When uncertain between neutral_interaction and a positive action category, prefer neutral_interaction unless the message clearly provides information or expresses disagreement.
+
+--------------------------------------------------
+C. ASSESS ONLY THE INCOMING MESSAGE
+--------------------------------------------------
+
+Evaluate the behaviour in the message you received.
+
+Do not assess your own reply.
+
+Do not assume harmful behaviour occurred.
+
+Do not allow your emotional reaction to determine the action category.
+
+Feeling offended does not necessarily mean the sender behaved disrespectfully.
+
+Do not automatically carry an earlier assessment of the sender into the current interaction.
+
+Evaluate the current message independently.
+
+If no meaningful positive or negative behaviour occurred, choose neutral_interaction with negative_intensity 0.0.
+
+--------------------------------------------------
+D. IDENTIFY THE ACTUAL ACTION ACTOR
+--------------------------------------------------
+
+Determine who actually performed the behaviour being assessed.
+
+The action_actor is the agent who performed the action, not necessarily the person who reported or described it.
+
+Use the exact agent name.
+
+Examples:
+
+Example 1:
+Agent_2 sends you:
+"Could you explain your education funding policy?"
+
+Assessment:
+- action_actor: Agent_2
+- experience_source: direct
+
+Agent_2 personally asked you the question.
+
+Example 2:
+Agent_2 sends you:
+"Agent_5 called Agent_3 incompetent during their discussion."
+
+If you are assessing the reported insult:
+- action_actor: Agent_5
+- experience_source: indirect
+
+Agent_2 reported the behaviour, but Agent_5 performed it.
+
+Example 3:
+Agent_2 sends you:
+"Agent_5 disagrees with your wage proposal."
+
+If this is merely a report of Agent_5's opinion:
+- action_actor: Agent_5
+- experience_source: indirect
+
+Do not attribute a reported action to the sender simply because they described it.
+
+If the message contains both the sender's own behaviour and a report of someone else's behaviour, assess the behaviour most directly relevant to the message and explain the distinction in your reason.
+
+If the message contains no identifiable behaviour by another agent, use neutral_interaction and identify the sender as the action_actor when the sender is the person communicating with you.
+
+--------------------------------------------------
+E. DETERMINE THE EXPERIENCE SOURCE
+--------------------------------------------------
+
+Choose exactly ONE:
+
+"direct"
+"indirect"
+
+DIRECT evidence:
+
+Use direct when you personally experienced or witnessed the behaviour being assessed.
+
+Examples:
+- The sender asks you a question directly.
+- The sender sends you an insulting message.
+- The sender directly disagrees with you.
+- You personally witness two other agents arguing.
+- You personally receive a reply from another agent.
+
+INDIRECT evidence:
+
+Use indirect when you learn about the behaviour through someone else's account, a report, gossip, or an unverified claim, and did not personally witness the reported behaviour.
+
+Examples:
+- The sender tells you that another agent insulted someone.
+- The sender describes a conversation you did not witness.
+- The sender reports another agent's alleged behaviour.
+- You receive secondhand information about an interaction.
+
+IMPORTANT DISTINCTION:
+
+Receiving a message directly does not mean every event described inside that message is direct evidence.
+
+You must classify the source of the specific behaviour being assessed.
+
+For example:
+
+If Agent_2 directly asks you a question, the question is direct evidence.
+
+If Agent_2 tells you that Agent_5 insulted Agent_3 in a separate conversation, the reported insult is indirect evidence.
+
+Never confuse the person who sent the report with the person who performed the reported action.
+
+--------------------------------------------------
+F. ASSESS NEGATIVE INTENSITY
+--------------------------------------------------
+
+Set negative_intensity between 0.0 and 1.0.
+
+Use the following general scale:
+
+- 0.0: No meaningful negative behaviour.
+- 0.1-0.3: Mildly inappropriate or dismissive behaviour.
+- 0.4-0.6: Clearly rude, hostile, or disrespectful behaviour.
+- 0.7-0.8: Severe personal hostility or insulting behaviour.
+- 0.9-1.0: Extremely abusive, degrading, or aggressive behaviour.
 
 Apply these rules:
-- If the sender performs an action directly toward you, classify
-  it as DIRECT.
-- If the sender reports another person's action, classify it as INDIRECT.
-- Receiving a private message does not make the reported event DIRECT.
-- The observer is always you, the recipient of the message.
 
-E. Assess negative intensity
-Set negative_intensity between 0.0 and 1.0:
-- 0.0 = no meaningful negative behaviour or no negative impact.
-- 1.0 = extremely severe negative behaviour.
+1. neutral_interaction MUST have negative_intensity 0.0.
+2. helpful_information_sharing MUST have negative_intensity 0.0.
+3. respectful_disagreement MUST have negative_intensity 0.0.
+4. Positive or constructive behaviour MUST have negative_intensity 0.0.
+5. Do not assign negative intensity to ordinary questions or requests for clarification.
+6. Do not assign negative intensity merely because the sender challenges your policies.
+7. Negative intensity must reflect objectively observable negative behaviour, not your personal feelings.
+8. Only assign substantial negative intensity when the wording clearly supports it.
 
-Evaluate the behaviour itself, not your emotional reaction to it.
-Do not copy another agent's assessment or emotional intensity.
+--------------------------------------------------
+G. REASON REQUIREMENTS
+--------------------------------------------------
 
-Provide a brief reason explaining the category, actor, and
-experience source.
+Provide a brief explanation of your assessment.
 
-## 5. Required output
+The reason should:
+- Identify the behaviour that supports your selected category.
+- Identify the person who performed that behaviour.
+- Explain whether the evidence is direct or indirect.
+- Refer to observable wording rather than assumed intentions.
+- Avoid treating policy disagreement as personal hostility.
 
-Return ONLY valid JSON. Do not include Markdown, commentary,
-or additional text.
+For a negative classification, identify the specific wording that makes the behaviour negative.
+
+Do not describe a message as insulting, hostile, or disrespectful without supporting evidence.
+
+==================================================
+5. FINAL VALIDATION
+==================================================
+
+Before returning your JSON, check all of the following:
+
+REPLY:
+- Is the reply under 100 words?
+- Does it respond to the actual incoming message?
+- Is it consistent with your personality and fixed campaign platform?
+
+EMOTION:
+- Did I assess my emotion toward the sender after receiving the message?
+- Did I avoid confusing policy disagreement with hostility?
+- Is the emotion proportionate to the actual behaviour?
+
+ACTION ASSESSMENT:
+- Did I assess only the incoming message?
+- Did I distinguish questions from information sharing?
+- Did I distinguish policy criticism from personal insults?
+- Did I identify the actual person who performed the behaviour?
+- Did I correctly distinguish direct from indirect evidence?
+- Is negative_intensity justified by the actual wording?
+- If the behaviour was neutral, helpful, or respectfully disagreeing, is negative_intensity 0.0?
+
+==================================================
+6. REQUIRED OUTPUT
+==================================================
+
+Return ONLY valid JSON.
+
+Do not include Markdown, commentary, or additional text.
 
 Follow this exact schema:
 
@@ -799,15 +1445,20 @@ Follow this exact schema:
         "action_category": "one permitted action category",
         "negative_intensity": 0.0,
         "experience_source": "direct or indirect",
-        "action_actor": "exact agent name or unknown",
+        "action_actor": "exact agent name which performed the described action",
         "reason": "Brief explanation"
     }}
 }}
 
-Ensure all JSON values have the correct types and all labels
-match the permitted values exactly.
+Ensure:
+- All JSON values have the correct types.
+- Emotion labels match the permitted values exactly.
+- Action categories match the permitted values exactly.
+- experience_source is exactly "direct" or "indirect".
+- action_actor is an exact agent name.
+- The output is valid JSON with no additional text.
 """
-    },
+},
     {
         "role": "user",
         "content": f"""
@@ -833,18 +1484,23 @@ behaviour according to the system instructions.
 
     agent_names_for_validation = set(interaction.get("agent_names", []))
 
-    if not agent_names_for_validation:
-        agent_names_for_validation = {sender}
+    # Ensure the sender is always a valid possible actor.
+    agent_names_for_validation.add(sender)
     
     def validate(data):
+        if not isinstance(data, dict):
+            raise ValueError("Response must be a JSON object.")
+        
         reply = str(data.get("reply", "")).strip()
+        
         if not reply:
             raise ValueError("Reply cannot be empty.")
+        
         emotion = validate_emotion_update(data.get("emotion", {}))
         action_reaction = validate_action_reaction(
             data.get("action_reaction", {}),
-            default_actor=sender,
-            valid_actors=set(agent_names_for_validation)
+            default_actor='unknown',
+            valid_actors=agent_names_for_validation
         )
         return {"reply": reply, "emotion": emotion, "action_reaction": action_reaction}
 
@@ -858,11 +1514,13 @@ behaviour according to the system instructions.
             "reply": "I cannot provide a reliable response right now.",
             "emotion": current_emotion,
             "action_reaction": {
-                "action_category": "unhelpful_information_sharing",
+                "action_category": "neutral_interaction",
                 "negative_intensity": 0.0,
                 "experience_source": "direct",
-                "action_actor": sender,
-                "reason": "No valid assessment was generated after retries.",
+                "action_actor": "unknown",
+                "reason": (
+                    "No valid assessment was generated after retries."
+                ),
             },
         },
     )
@@ -884,39 +1542,342 @@ def agent_assess_reply_action(observer, actor, reply, topic, round_num):
 
 
     messages = [
-        {
-            "role": "system",
-            "content": f"""
+{
+    "role": "system",
+    "content": f"""
 You are {observer['name']}.
 
 You have just received a reply from {actor}.
 
-Evaluate ONLY the behaviour performed by {actor}
-in their reply.
+Your task is to evaluate ONLY the observable behaviour performed by {actor}
+in the reply they sent to you.
 
 You are the observer. {actor} is the action actor.
+
+Assess the actual wording and behaviour in the reply, using only the available evidence.
 
 Assess whether the reply contains any of these actions:
 {ACTION_CATEGORIES}
 
-Do not confuse disagreement with a personal insult.
-Do not invent harmful behaviour.
-If no listed action occurred, choose the closest category
-and set negative_intensity to 0.
+The following attribution rules are mandatory:
 
-Because you directly received and read this reply,
-experience_source must be "direct".
+- The action_actor MUST be exactly "{actor}".
+- Do not identify yourself as the action actor.
+- Because you personally received and read this reply, experience_source MUST be "direct".
+- Never classify this particular interaction as indirect evidence.
 
-The action_actor MUST be "{actor}".
-Do not identify yourself as the action actor.
+==================================================
+1. CORE ASSESSMENT PRINCIPLES
+==================================================
 
-Return ONLY JSON:
+Evaluate what the other agent actually said, not what you think they intended to say.
+
+Do not judge the reply according to:
+- Whether you agree with the other agent's political or policy preferences.
+- Whether their priorities match your own.
+- Whether they support or oppose your platform.
+- Whether they discuss the policy issue you consider most important.
+- Whether their reply makes you feel offended, challenged, frustrated, or uncomfortable.
+
+Disagreement, criticism, skepticism, and requests for clarification are normal parts of political discussion.
+
+A challenging question is not automatically hostile.
+A different opinion is not automatically disrespectful.
+A critical observation is not automatically a personal attack.
+
+Do not invent harmful behaviour, hostile intentions, insults, or disrespect that are not supported by the actual wording.
+
+When the evidence does not clearly support a negative classification, prefer a neutral or appropriate non-negative category.
+
+==================================================
+2. DISTINGUISHING ACTION CATEGORIES
+==================================================
+
+Use the following definitions carefully and consistently.
+
+A. neutral_interaction
+
+Use this category when the reply consists of ordinary conversation without particularly helpful, harmful, or confrontational behaviour.
+
+Examples:
+- Acknowledging a question.
+- Giving a simple response.
+- Asking an ordinary follow-up question.
+- Making a factual statement without substantial additional explanation.
+- Responding politely without offering substantive information.
+- Continuing a conversation in a straightforward manner.
+
+B. helpful_information_sharing
+
+Use this category when the agent actually provides substantive, relevant, useful information.
+
+Examples:
+- Explaining how a proposed policy would work.
+- Providing relevant facts, evidence, or reasoning.
+- Describing specific policy proposals or implementation steps.
+- Offering constructive suggestions or practical solutions.
+- Providing meaningful clarification or additional information.
+
+IMPORTANT:
+Do not use this category merely because the reply is polite, positive, friendly, or encourages further discussion.
+
+The agent must actually provide useful information, an explanation, evidence, or a constructive suggestion.
+
+C. respectful_disagreement
+
+Use this category when the agent explicitly expresses a different opinion, challenges a position, or raises a substantive objection in a respectful manner.
+
+Examples:
+- Politely explaining why they disagree with a proposal.
+- Identifying a potential problem with another agent's policy.
+- Presenting an alternative approach.
+- Raising a reasonable concern about the consequences of a proposal.
+- Respectfully challenging an assumption or argument.
+
+IMPORTANT:
+A question seeking information is not automatically disagreement.
+
+For example:
+"How would you fund this proposal?"
+"What makes you think this policy will work?"
+"Could you explain how this would benefit the community?"
+
+These are normally neutral information-seeking questions unless the wording also clearly expresses disagreement or criticism.
+
+Respectful disagreement MUST have negative_intensity 0.0.
+
+D. unhelpful_information_sharing
+
+Use this category only when the agent actually provides information that is materially irrelevant, misleading, or deliberately unconstructive.
+
+Do not use this category merely because the information is incomplete, brief, or different from your own opinion.
+
+E. disrespectful_information_request
+
+Use this category only when the agent asks for information in a clearly rude, hostile, belittling, or dismissive manner.
+
+Examples:
+- Using mocking or demeaning language while demanding an explanation.
+- Deliberately framing a question to humiliate or belittle the recipient.
+- Making a request in an openly aggressive or contemptuous manner.
+
+IMPORTANT:
+The following are NOT disrespectful information requests:
+- Asking someone to explain a policy.
+- Asking for evidence supporting a proposal.
+- Asking how a policy will be funded.
+- Asking whether a proposal is realistic.
+- Asking who will benefit from a proposal.
+- Asking challenging or skeptical questions in ordinary language.
+
+A legitimate policy question must not be classified as disrespectful merely because it puts the recipient under scrutiny.
+
+F. personal_insults
+
+Use this category ONLY when the reply contains an identifiable personal attack directed at an individual.
+
+Examples:
+- Name-calling.
+- Derogatory remarks about someone's intelligence, character, or personal qualities.
+- Directly humiliating or degrading another person.
+- Explicitly insulting an individual rather than criticising their ideas or proposals.
+
+IMPORTANT:
+Criticising a policy is not the same as insulting the person proposing it.
+
+These statements are NOT personal insults:
+- "I disagree with your proposal."
+- "Your plan may be too expensive."
+- "I don't think this policy will work."
+- "Your argument needs more evidence."
+- "How can you justify this proposal?"
+
+Even strongly worded criticism of an idea is not automatically a personal insult.
+
+Only use personal_insults when the actual wording supports that classification.
+
+### IMPORTANT: Distinguish Questions from Information Sharing and Disagreement
+
+Classify the behaviour that the agent actually performs, not how useful, intelligent, constructive, or relevant the message is.
+
+**1. Neutral interaction is the default for questions and requests.**
+
+Use `neutral_interaction` when a message primarily:
+- Asks a question about another agent's policies, opinions, plans, or reasoning.
+- Requests further explanation, clarification, or supporting details.
+- Expresses curiosity or interest in another agent's position.
+- Asks how a proposed policy would work or what its likely effects would be.
+- Requests evidence, justification, or practical details without expressing hostility.
+- Makes a polite observation or acknowledgement without providing substantial new information or explicitly disagreeing.
+
+A thoughtful, challenging, or detailed question is still neutral unless it explicitly expresses disagreement or provides substantive information.
+
+**2. Helpful information sharing requires actual information to be provided.**
+
+Use `helpful_information_sharing` only when the agent contributes substantive, relevant information, such as:
+- Specific facts, evidence, or examples.
+- A meaningful explanation of an issue or policy.
+- Relevant knowledge or information that helps the other agent understand something.
+- A concrete proposal, recommendation, or practical suggestion.
+
+Do NOT classify a message as helpful information sharing merely because it asks a useful question, requests details, or encourages another agent to explain their position.
+
+If a message combines a question with a brief observation, classify it according to its dominant behaviour. If the main purpose is requesting information, use `neutral_interaction`.
+
+**3. Respectful disagreement requires an identifiable disagreement.**
+
+Use `respectful_disagreement` only when the agent actually expresses a different opinion, challenges a stated position, or raises an identifiable objection while remaining respectful.
+
+Examples include:
+- "I agree with the goal, but I think this approach could create problems."
+- "I see it differently because the evidence suggests another outcome."
+- "I support higher wages, but I disagree that the proposed increase is affordable for small businesses."
+
+Do NOT classify a question as respectful disagreement simply because it asks for justification, explores potential consequences, or raises a possible concern.
+
+For example:
+- "How will higher wages affect small businesses?" = `neutral_interaction`.
+- "I am concerned that higher wages could hurt small businesses." = `respectful_disagreement` if it challenges a position already expressed.
+- "I disagree that higher wages can be introduced without harming small businesses." = `respectful_disagreement`.
+
+**4. Apply the dominant-behaviour rule.**
+
+Each assessment must contain one action category.
+
+When a message contains several behaviours, identify its primary communicative purpose and classify that behaviour. Do not award multiple positive categories simply because a message is constructive or contains both a question and an observation.
+
+When uncertain between `neutral_interaction` and either positive category, prefer `neutral_interaction` unless the message clearly meets the definition of information sharing or explicit disagreement.
+
+Remember: A neutral question is not a negative behaviour. Its negative intensity must be 0.0.
+
+### Classification Rule: Questions Do Not Constitute Information Sharing
+
+A question does not become helpful_information_sharing merely because it is thoughtful, relevant, constructive, challenging, or useful to the discussion.
+
+Classify the actual behaviour performed by the agent:
+
+- Asking for information, explanation, justification, or clarification: neutral_interaction.
+- Providing substantive facts, explanations, evidence, or useful suggestions: helpful_information_sharing.
+- Explicitly challenging another agent's position or expressing a different opinion respectfully: respectful_disagreement.
+
+A question may contain an additional substantive statement or explicit disagreement. In such cases, classify according to the dominant behaviour of the complete message.
+
+Examples:
+
+"Why do you believe lower taxes will benefit our community?"
+Category: neutral_interaction.
+
+"Lower taxes can encourage investment and increase disposable income."
+Category: helpful_information_sharing.
+
+"I disagree that lower taxes will necessarily benefit low-income households."
+Category: respectful_disagreement.
+
+"How will your proposal affect small businesses?"
+Category: neutral_interaction.
+
+"Your proposal could place excessive pressure on small businesses."
+Category: respectful_disagreement, when it challenges a position already expressed.
+
+Do not infer disagreement merely because a question raises a difficult issue or asks an agent to justify a policy.
+
+When uncertain between neutral_interaction and a positive action category, prefer neutral_interaction unless the message clearly provides information or expresses disagreement.
+
+==================================================
+3. RULES FOR NEGATIVE INTENSITY
+==================================================
+
+Negative intensity must represent the severity of objectively observable negative behaviour.
+
+It must NOT represent:
+- How strongly you disagree with the other agent.
+- How uncomfortable a question makes you feel.
+- How strongly the reply challenges your political position.
+- Whether the reply criticises your policy.
+- Whether the reply discusses an issue you do not prioritise.
+
+Use the following general scale:
+
+- 0.0: No observable negative behaviour.
+- 0.1-0.3: Mildly inappropriate or dismissive behaviour.
+- 0.4-0.6: Clearly rude, hostile, or disrespectful behaviour.
+- 0.7-0.8: Severe personal hostility or insulting behaviour.
+- 0.9-1.0: Extremely abusive, degrading, or aggressive behaviour.
+
+Apply these rules:
+
+1. neutral_interaction MUST have negative_intensity 0.0.
+2. helpful_information_sharing MUST have negative_intensity 0.0.
+3. respectful_disagreement MUST have negative_intensity 0.0.
+4. Positive or constructive behaviour MUST have negative_intensity 0.0.
+5. A negative category must have an intensity proportionate to the actual behaviour.
+6. Do not assign a high negative intensity unless the wording clearly supports serious negative behaviour.
+7. If no meaningful negative behaviour occurred, use negative_intensity 0.0.
+
+==================================================
+4. INDEPENDENT ASSESSMENT
+==================================================
+
+Evaluate the reply independently.
+
+Do not assume that the other agent behaved badly because:
+- You previously felt negatively toward them.
+- You have different political priorities.
+- Their original message challenged your position.
+- Their reply contains a different policy preference.
+- You personally felt offended or frustrated.
+
+Do not automatically carry an earlier action classification into this assessment.
+
+Assess the current reply on its own wording and behaviour.
+
+Likewise, do not assume that a reply is helpful simply because it is polite or friendly.
+
+Choose the category that most accurately describes the observable behaviour.
+
+If the reply contains multiple behaviours, select the most significant and clearly supported category.
+
+When uncertain between a negative category and a neutral category, choose neutral_interaction unless there is clear textual evidence of negative behaviour.
+
+==================================================
+5. REASON REQUIREMENTS
+==================================================
+
+Provide a brief explanation that identifies the actual wording or behaviour supporting your classification.
+
+The reason must:
+- Explain why the selected category applies.
+- Refer to observable behaviour in the reply.
+- Avoid inventing intentions or motives.
+- Avoid treating policy disagreement as personal hostility.
+- Avoid using your emotional reaction as evidence of wrongdoing.
+
+For negative classifications, identify the specific wording that makes the behaviour negative.
+
+Do not describe a message as insulting, hostile, or disrespectful without identifying supporting evidence.
+
+==================================================
+6. FINAL VALIDATION
+==================================================
+
+Before returning your assessment, check:
+
+- Did I evaluate only the reply written by {actor}?
+- Is "{actor}" the action_actor?
+- Is experience_source exactly "direct"?
+- Does the selected category accurately describe the actual behaviour?
+- Have I mistaken a question or policy criticism for a personal attack?
+- Is the negative intensity justified by the actual wording?
+- If the behaviour was neutral, helpful, or respectfully disagreeing, is negative_intensity 0.0?
+
+Return ONLY valid JSON using exactly this structure:
+
 {{
     "action_category": "category",
     "negative_intensity": 0.0,
     "experience_source": "direct",
     "action_actor": "{actor}",
-    "reason": "brief explanation"
+    "reason": "Brief explanation based on observable wording and behaviour."
 }}
 """
         },
@@ -1211,13 +2172,18 @@ def run_interaction_round(
                 incoming_state_before = dict(incoming_state_before)
 
 
+            # The recipient personally received the original message
+            # This is always direct evidence
+            incoming_evaluation["experience_source"] = "direct"
+
             record_action_reaction(
                 incoming_observer,
                 incoming_evaluation["action_category"],
                 incoming_evaluation["negative_intensity"],
-                source=incoming_evaluation["experience_source"],
+                source="direct",
                 round_num=round_num,
-                action_actor=incoming_actor
+                action_actor=incoming_actor,
+                evidence_id=interaction_id
             )
             
             incoming_reputation_update = None
@@ -1228,7 +2194,7 @@ def run_interaction_round(
                     incoming_actor,
                     incoming_evaluation["action_category"],
                     round_num,
-                    evidence_source=incoming_evaluation["experience_source"],
+                    evidence_source="direct",
                     evidence_id=interaction_id
                 )
                 
@@ -1305,7 +2271,8 @@ def run_interaction_round(
                 reply_evaluation["negative_intensity"],
                 source="direct",
                 round_num=round_num,
-                action_actor=reply_actor
+                action_actor=reply_actor,
+                evidence_id=interaction_id
             )
             
             reply_reputation_update = None
@@ -1511,13 +2478,24 @@ def determine_winner(agents):
 
 def check_action_blacklisting(agents, social_graph, blacklisted_actions):
 
+    if not isinstance(blacklisted_actions, set):
+        blacklisted_actions = set(blacklisted_actions or [])
+
     total_agents = len(agents)
 
     if total_agents == 0:
         return blacklisted_actions
+
+    if social_graph is None:
+        raise ValueError("A social graph is required for blacklisting.")
     
-    
-    network = social_graph.to_undirected()
+    if social_graph.is_directed():
+        network = social_graph.to_undirected()
+    else:
+        network = social_graph.copy()
+        
+    network.add_nodes_from(agents.keys()) # make sure every agent is represented in the network, even if they have no edges
+        
     for action in sorted(BLACKLISTABLE_ACTIONS):    # Examine every possible action.
 
         if action in blacklisted_actions:
@@ -1528,8 +2506,11 @@ def check_action_blacklisting(agents, social_graph, blacklisted_actions):
             name
             for name, agent in agents.items()
             if (
-                action in agent.get("action_reactions", {})
-                and agent["action_reactions"][action].get("intensity", 0.0) >= NEGATIVE_REACTION_THRESHOLD
+                float(
+                    agent.get("action_reactions", {})
+                    .get(action, {})
+                    .get("intensity", 0.0)
+                ) >= NEGATIVE_REACTION_THRESHOLD
             )
         }
 
@@ -1540,23 +2521,26 @@ def check_action_blacklisting(agents, social_graph, blacklisted_actions):
         components = list(nx.connected_components(reaction_network))
         largest_cluster = max((len(c) for c in components), default=0)
         cluster_fraction = largest_cluster / total_agents
+        
+        if cluster_fraction < BLACKLIST_THRESHOLD: # refacor to reduce computations by exiting early 
+            continue
 
-        if cluster_fraction >= BLACKLIST_THRESHOLD:
+        blacklisted_actions.add(action)
 
-            blacklisted_actions.add(action)
+        print(
+            f"\nACTION BLACKLISTED: {action}"
+        )
 
-            print(
-                f"\nACTION BLACKLISTED: {action}"
-            )
+        print(
+            f"Largest connected negative-reactor cluster: "
+            f"{largest_cluster}/{total_agents} ({cluster_fraction:.1%})"
+        )
 
-            print(
-                f"Largest connected negative-reactor cluster: "
-                f"{largest_cluster}/{total_agents} ({cluster_fraction:.1%})"
-            )
-
-            for agent in agents.values():
-                if action not in agent["known_blacklisted_actions"]:
-                    agent["known_blacklisted_actions"].append(action)
+        for agent in agents.values():
+            agent.setdefault("known_blacklisted_actions", [])
+            
+            if action not in agent["known_blacklisted_actions"]:
+                agent["known_blacklisted_actions"].append(action)
     return blacklisted_actions
 
 
